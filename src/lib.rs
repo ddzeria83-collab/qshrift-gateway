@@ -5,21 +5,23 @@ use chacha20poly1305::{
     ChaCha20Poly1305, Nonce,
 };
 use rand::RngCore;
+use std::collections::HashMap;
 use std::fmt;
 use zeroize::{Zeroize, Zeroizing};
 
 const TOKEN_PREFIX: &str = "q.qsh:";
 const VERSION_BYTE: u8 = 0x02;
-const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
 
 #[derive(Debug)]
 pub enum QshError {
     InvalidFormat,
     InvalidVersion,
+    UnknownKeyId(String),
     KdfError,
     EncryptionError,
     DecryptionError,
+    ShardingError,
 }
 
 impl fmt::Display for QshError {
@@ -27,14 +29,19 @@ impl fmt::Display for QshError {
         match self {
             QshError::InvalidFormat => write!(f, "Invalid q.qsh token format"),
             QshError::InvalidVersion => write!(f, "Unsupported token version"),
+            QshError::UnknownKeyId(kid) => write!(f, "Unknown key ID: {}", kid),
             QshError::KdfError => write!(f, "Key derivation failed"),
             QshError::EncryptionError => write!(f, "Encryption failed"),
             QshError::DecryptionError => write!(f, "Decryption failed"),
+            QshError::ShardingError => write!(f, "Invalid secret shards"),
         }
     }
 }
 
-fn derive_key_argon2id(master_secret: &str, salt: &[u8]) -> Result<Zeroizing<[u8; 32]>, QshError> {
+/// Derives a 32-byte Key Encryption Key (KEK) once using Argon2id.
+fn derive_kek_argon2id(master_secret: &str, kid: &str) -> Result<Zeroizing<[u8; 32]>, QshError> {
+    let salt_hash = blake3::hash(format!("qshrift:kek:{}", kid).as_bytes());
+    let salt = &salt_hash.as_bytes()[..16];
     let params = Params::new(19 * 1024, 2, 1, Some(32)).map_err(|_| QshError::KdfError)?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut key = Zeroizing::new([0u8; 32]);
@@ -44,78 +51,167 @@ fn derive_key_argon2id(master_secret: &str, salt: &[u8]) -> Result<Zeroizing<[u8
     Ok(key)
 }
 
-/// Seals plaintext into `q.qsh:v2:<kid>:<base64(version|salt|nonce|ciphertext)>`
-pub fn seal_qsh_with_kid(plaintext: &str, master_secret: &str, kid: &str) -> Result<String, QshError> {
-    let mut salt = [0u8; SALT_LEN];
-    let mut nonce_bytes = [0u8; NONCE_LEN];
-    let mut rng = rand::thread_rng();
-    rng.fill_bytes(&mut salt);
-    rng.fill_bytes(&mut nonce_bytes);
+/// KeyRing holds pre-derived Argon2id keys for fast ChaCha20-Poly1305 ops and real key rotation.
+pub struct KeyRing {
+    active_kid: String,
+    keys: HashMap<String, Zeroizing<[u8; 32]>>,
+}
 
-    let key = derive_key_argon2id(master_secret, &salt)?;
-    let cipher = ChaCha20Poly1305::new(key.as_ref().into());
-    let nonce = Nonce::from_slice(&nonce_bytes);
+impl KeyRing {
+    /// Parses `k1:secret1,k2:secret2` and uses the last key (or explicit `active_kid`) as active.
+    pub fn from_env_str(raw: &str, active_kid: Option<&str>) -> Result<Self, QshError> {
+        let mut keys = HashMap::new();
+        let mut last_kid = String::new();
 
-    let mut plain_bytes = plaintext.as_bytes().to_vec();
-    let ciphertext = cipher
-        .encrypt(nonce, plain_bytes.as_slice())
-        .map_err(|_| {
+        for entry in raw.split(',') {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = trimmed.splitn(2, ':').collect();
+            if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+                return Err(QshError::KdfError);
+            }
+            let kid = parts[0].trim().to_string();
+            let secret = parts[1].trim();
+            let kek = derive_kek_argon2id(secret, &kid)?;
+            keys.insert(kid.clone(), kek);
+            last_kid = kid;
+        }
+
+        if keys.is_empty() {
+            return Err(QshError::KdfError);
+        }
+
+        let active = match active_kid {
+            Some(k) if keys.contains_key(k) => k.to_string(),
+            Some(k) => return Err(QshError::UnknownKeyId(k.to_string())),
+            None => last_kid,
+        };
+
+        Ok(Self {
+            active_kid: active,
+            keys,
+        })
+    }
+
+    pub fn active_kid(&self) -> &str {
+        &self.active_kid
+    }
+
+    /// Seals plaintext with the active key: `q.qsh:v2:<kid>:<base64(version|nonce|ciphertext)>`
+    pub fn seal(&self, plaintext: &str) -> Result<String, QshError> {
+        let key = self
+            .keys
+            .get(&self.active_kid)
+            .ok_or_else(|| QshError::UnknownKeyId(self.active_kid.clone()))?;
+
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        rand::thread_rng().fill_bytes(&mut nonce_bytes);
+
+        let cipher = ChaCha20Poly1305::new(key.as_ref().into());
+        let nonce = Nonce::from_slice(&nonce_bytes);
+
+        let mut plain_bytes = plaintext.as_bytes().to_vec();
+        let ciphertext = cipher.encrypt(nonce, plain_bytes.as_slice()).map_err(|_| {
             plain_bytes.zeroize();
             QshError::EncryptionError
         })?;
-    plain_bytes.zeroize();
+        plain_bytes.zeroize();
 
-    let mut payload = Vec::with_capacity(1 + SALT_LEN + NONCE_LEN + ciphertext.len());
-    payload.push(VERSION_BYTE);
-    payload.extend_from_slice(&salt);
-    payload.extend_from_slice(&nonce_bytes);
-    payload.extend_from_slice(&ciphertext);
+        let mut payload = Vec::with_capacity(1 + NONCE_LEN + ciphertext.len());
+        payload.push(VERSION_BYTE);
+        payload.extend_from_slice(&nonce_bytes);
+        payload.extend_from_slice(&ciphertext);
 
-    Ok(format!("{}v2:{}:{}", TOKEN_PREFIX, kid, BASE64.encode(payload)))
+        Ok(format!(
+            "{}v2:{}:{}",
+            TOKEN_PREFIX,
+            self.active_kid,
+            BASE64.encode(payload)
+        ))
+    }
+
+    /// Opens a `q.qsh:v2:<kid>:<base64>` token using the exact key matching `<kid>`.
+    pub fn open(&self, token: &str) -> Result<Zeroizing<String>, QshError> {
+        let stripped = token
+            .strip_prefix(TOKEN_PREFIX)
+            .ok_or(QshError::InvalidFormat)?;
+
+        let parts: Vec<&str> = stripped.splitn(3, ':').collect();
+        if parts.len() != 3 || parts[0] != "v2" {
+            return Err(QshError::InvalidFormat);
+        }
+
+        let kid = parts[1];
+        let key = self
+            .keys
+            .get(kid)
+            .ok_or_else(|| QshError::UnknownKeyId(kid.to_string()))?;
+
+        let raw = BASE64
+            .decode(parts[2])
+            .map_err(|_| QshError::InvalidFormat)?;
+
+        if raw.len() < 1 + NONCE_LEN + 16 {
+            return Err(QshError::InvalidFormat);
+        }
+        if raw[0] != VERSION_BYTE {
+            return Err(QshError::InvalidVersion);
+        }
+
+        let nonce_bytes = &raw[1..1 + NONCE_LEN];
+        let ciphertext = &raw[1 + NONCE_LEN..];
+
+        let cipher = ChaCha20Poly1305::new(key.as_ref().into());
+        let nonce = Nonce::from_slice(nonce_bytes);
+
+        let decrypted = cipher
+            .decrypt(nonce, ciphertext)
+            .map_err(|_| QshError::DecryptionError)?;
+
+        let s = String::from_utf8(decrypted).map_err(|_| QshError::DecryptionError)?;
+        Ok(Zeroizing::new(s))
+    }
 }
 
-/// Backwards-compatible helper using default kid "k1"
-pub fn seal_qsh(plaintext: &str, master_secret: &str) -> Result<String, QshError> {
-    seal_qsh_with_kid(plaintext, master_secret, "k1")
+/// Splits a secret into `n` XOR shards (n-of-n). All `n` shards are required to reconstruct.
+pub fn split_secret(secret: &[u8], shards: usize) -> Result<Vec<Vec<u8>>, QshError> {
+    if shards < 2 || secret.is_empty() {
+        return Err(QshError::ShardingError);
+    }
+    let mut rng = rand::thread_rng();
+    let mut out = Vec::with_capacity(shards);
+    let mut last = secret.to_vec();
+
+    for _ in 0..shards - 1 {
+        let mut s = vec![0u8; secret.len()];
+        rng.fill_bytes(&mut s);
+        for i in 0..secret.len() {
+            last[i] ^= s[i];
+        }
+        out.push(s);
+    }
+    out.push(last);
+    Ok(out)
 }
 
-/// Opens a `q.qsh:v2:<kid>:<base64>` token and returns the decrypted plaintext
-pub fn open_qsh(token: &str, master_secret: &str) -> Result<Zeroizing<String>, QshError> {
-    let stripped = token
-        .strip_prefix(TOKEN_PREFIX)
-        .ok_or(QshError::InvalidFormat)?;
-
-    let parts: Vec<&str> = stripped.splitn(3, ':').collect();
-    if parts.len() != 3 || parts[0] != "v2" {
-        return Err(QshError::InvalidFormat);
+/// Reconstructs the original secret from all `n` XOR shards.
+pub fn combine_secret(shards: &[Vec<u8>]) -> Result<Zeroizing<Vec<u8>>, QshError> {
+    if shards.len() < 2 {
+        return Err(QshError::ShardingError);
     }
-
-    let raw = BASE64
-        .decode(parts[2])
-        .map_err(|_| QshError::InvalidFormat)?;
-
-    if raw.len() < 1 + SALT_LEN + NONCE_LEN + 16 {
-        return Err(QshError::InvalidFormat);
+    let len = shards[0].len();
+    if len == 0 || shards.iter().any(|s| s.len() != len) {
+        return Err(QshError::ShardingError);
     }
-
-    if raw[0] != VERSION_BYTE {
-        return Err(QshError::InvalidVersion);
+    let mut res = Zeroizing::new(vec![0u8; len]);
+    for shard in shards {
+        for i in 0..len {
+            res[i] ^= shard[i];
+        }
     }
-
-    let salt = &raw[1..1 + SALT_LEN];
-    let nonce_bytes = &raw[1 + SALT_LEN..1 + SALT_LEN + NONCE_LEN];
-    let ciphertext = &raw[1 + SALT_LEN + NONCE_LEN..];
-
-    let key = derive_key_argon2id(master_secret, salt)?;
-    let cipher = ChaCha20Poly1305::new(key.as_ref().into());
-    let nonce = Nonce::from_slice(nonce_bytes);
-
-    let decrypted = cipher
-        .decrypt(nonce, ciphertext)
-        .map_err(|_| QshError::DecryptionError)?;
-
-    let s = String::from_utf8(decrypted).map_err(|_| QshError::DecryptionError)?;
-    Ok(Zeroizing::new(s))
+    Ok(res)
 }
 
 #[cfg(test)]
@@ -123,34 +219,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn seal_and_open_roundtrip() {
-        let secret = "super-strong-master-secret-key-2026";
-        let plaintext = "user@example.com";
-        let token = seal_qsh_with_kid(plaintext, secret, "k1").expect("seal failed");
-        assert!(token.starts_with("q.qsh:v2:k1:"));
+    fn key_rotation_opens_old_and_new_tokens() {
+        let ring_v1 = KeyRing::from_env_str("k1:old-secret-key", Some("k1")).unwrap();
+        let old_token = ring_v1.seal("legacy@example.com").unwrap();
+        assert!(old_token.starts_with("q.qsh:v2:k1:"));
 
-        let opened = open_qsh(&token, secret).expect("open failed");
-        assert_eq!(opened.as_str(), plaintext);
+        let ring_v2 =
+            KeyRing::from_env_str("k1:old-secret-key,k2:new-secret-key", Some("k2")).unwrap();
+        let new_token = ring_v2.seal("current@example.com").unwrap();
+        assert!(new_token.starts_with("q.qsh:v2:k2:"));
+
+        assert_eq!(ring_v2.open(&old_token).unwrap().as_str(), "legacy@example.com");
+        assert_eq!(ring_v2.open(&new_token).unwrap().as_str(), "current@example.com");
     }
 
     #[test]
-    fn wrong_master_secret_fails() {
-        let token = seal_qsh("my-password", "correct-key").expect("seal failed");
-        let res = open_qsh(&token, "wrong-key");
-        assert!(res.is_err());
+    fn unknown_kid_is_rejected() {
+        let ring_v1 = KeyRing::from_env_str("k1:secret1", Some("k1")).unwrap();
+        let token = ring_v1.seal("secret").unwrap();
+        let ring_v2 = KeyRing::from_env_str("k2:secret2", Some("k2")).unwrap();
+        assert!(matches!(ring_v2.open(&token), Err(QshError::UnknownKeyId(_))));
     }
 
     #[test]
     fn tampered_token_fails() {
-        let mut token = seal_qsh("secret-data", "master-key").expect("seal failed");
+        let ring = KeyRing::from_env_str("k1:secret1", Some("k1")).unwrap();
+        let mut token = ring.seal("secret-data").unwrap();
         let last = token.pop().unwrap();
         token.push(if last == 'A' { 'B' } else { 'A' });
-        assert!(open_qsh(&token, "master-key").is_err());
+        assert!(ring.open(&token).is_err());
     }
 
     #[test]
-    fn invalid_format_rejected() {
-        assert!(open_qsh("not-a-token", "master-key").is_err());
-        assert!(open_qsh("q.qsh:v1:abc", "master-key").is_err());
+    fn secret_sharding_roundtrip() {
+        let master = b"qshrift-master-key-bytes-32-len!";
+        let shards = split_secret(master, 3).unwrap();
+        assert_eq!(shards.len(), 3);
+        let recovered = combine_secret(&shards).unwrap();
+        assert_eq!(recovered.as_slice(), master);
+    }
+
+    #[test]
+    fn missing_shard_does_not_recover_secret() {
+        let master = b"top-secret-key";
+        let shards = split_secret(master, 3).unwrap();
+        let partial = combine_secret(&shards[..2]).unwrap();
+        assert_ne!(partial.as_slice(), master);
     }
 }

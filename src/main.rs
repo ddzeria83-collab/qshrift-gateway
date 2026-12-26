@@ -4,9 +4,10 @@ use axum::{
     routing::{get, post},
     Json, Router,
 };
-use qshrift_core::{open_qsh, seal_qsh_with_kid};
+use qshrift_core::KeyRing;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     collections::HashMap,
     env,
@@ -22,18 +23,21 @@ struct ClientState {
 
 #[derive(Clone)]
 struct AppState {
-    master_secret: Arc<String>,
-    key_id: Arc<String>,
+    keyring: Arc<KeyRing>,
     clients: Arc<Mutex<HashMap<String, ClientState>>>,
     secret_patterns: Arc<Vec<Regex>>,
     qsh_token_pattern: Arc<Regex>,
+    http_client: reqwest::Client,
+    upstream_llm_url: Option<Arc<String>>,
+    upstream_api_key: Option<Arc<String>>,
 }
 
 #[derive(Serialize)]
 struct HealthResponse {
     status: &'static str,
     version: &'static str,
-    key_id: String,
+    active_key_id: String,
+    proxy_enabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -151,11 +155,50 @@ fn check_auth_and_rate_limit(
     Ok(api_key.to_string())
 }
 
+fn redact_text(text: &str, state: &AppState) -> (String, usize) {
+    let mut result = text.to_string();
+    let mut count = 0;
+    for re in state.secret_patterns.iter() {
+        result = re
+            .replace_all(&result, |caps: &regex::Captures| {
+                let matched = &caps[0];
+                match state.keyring.seal(matched) {
+                    Ok(token) => {
+                        count += 1;
+                        token
+                    }
+                    Err(_) => matched.to_string(),
+                }
+            })
+            .to_string();
+    }
+    (result, count)
+}
+
+fn restore_text(text: &str, state: &AppState) -> (String, usize) {
+    let mut count = 0;
+    let restored = state
+        .qsh_token_pattern
+        .replace_all(text, |caps: &regex::Captures| {
+            let token = &caps[0];
+            match state.keyring.open(token) {
+                Ok(plaintext) => {
+                    count += 1;
+                    plaintext.to_string()
+                }
+                Err(_) => token.to_string(),
+            }
+        })
+        .to_string();
+    (restored, count)
+}
+
 async fn handle_health(State(state): State<AppState>) -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
-        key_id: state.key_id.as_ref().clone(),
+        active_key_id: state.keyring.active_kid().to_string(),
+        proxy_enabled: state.upstream_llm_url.is_some(),
     })
 }
 
@@ -165,7 +208,6 @@ async fn handle_seal(
     Json(payload): Json<SealRequest>,
 ) -> Result<Json<SealResponse>, (StatusCode, Json<ErrorResponse>)> {
     let client_id = check_auth_and_rate_limit(&headers, &state.clients)?;
-
     if payload.password.is_empty() {
         audit_log("seal", &client_id, "bad_request", 0);
         return Err((
@@ -175,8 +217,7 @@ async fn handle_seal(
             }),
         ));
     }
-
-    match seal_qsh_with_kid(&payload.password, &state.master_secret, &state.key_id) {
+    match state.keyring.seal(&payload.password) {
         Ok(token) => {
             audit_log("seal", &client_id, "ok", 1);
             Ok(Json(SealResponse { token }))
@@ -199,8 +240,7 @@ async fn handle_verify(
     Json(payload): Json<VerifyRequest>,
 ) -> Result<Json<VerifyResponse>, (StatusCode, Json<ErrorResponse>)> {
     let client_id = check_auth_and_rate_limit(&headers, &state.clients)?;
-
-    match open_qsh(&payload.token, &state.master_secret) {
+    match state.keyring.open(&payload.token) {
         Ok(decrypted) => {
             let h1 = blake3::hash(decrypted.as_bytes());
             let h2 = blake3::hash(payload.password.as_bytes());
@@ -221,28 +261,10 @@ async fn handle_redact(
     Json(payload): Json<RedactRequest>,
 ) -> Result<Json<RedactResponse>, (StatusCode, Json<ErrorResponse>)> {
     let client_id = check_auth_and_rate_limit(&headers, &state.clients)?;
-
-    let mut result = payload.text;
-    let mut redacted_count = 0;
-
-    for re in state.secret_patterns.iter() {
-        result = re
-            .replace_all(&result, |caps: &regex::Captures| {
-                let matched = &caps[0];
-                match seal_qsh_with_kid(matched, &state.master_secret, &state.key_id) {
-                    Ok(token) => {
-                        redacted_count += 1;
-                        token
-                    }
-                    Err(_) => matched.to_string(),
-                }
-            })
-            .to_string();
-    }
-
+    let (sanitized_text, redacted_count) = redact_text(&payload.text, &state);
     audit_log("redact", &client_id, "ok", redacted_count);
     Ok(Json(RedactResponse {
-        sanitized_text: result,
+        sanitized_text,
         redacted_count,
     }))
 }
@@ -253,33 +275,107 @@ async fn handle_restore(
     Json(payload): Json<RestoreRequest>,
 ) -> Result<Json<RestoreResponse>, (StatusCode, Json<ErrorResponse>)> {
     let client_id = check_auth_and_rate_limit(&headers, &state.clients)?;
-    let mut restored_count = 0;
-
-    let restored = state
-        .qsh_token_pattern
-        .replace_all(&payload.text, |caps: &regex::Captures| {
-            let token = &caps[0];
-            match open_qsh(token, &state.master_secret) {
-                Ok(plaintext) => {
-                    restored_count += 1;
-                    plaintext.to_string()
-                }
-                Err(_) => token.to_string(),
-            }
-        })
-        .to_string();
-
+    let (restored_text, restored_count) = restore_text(&payload.text, &state);
     audit_log("restore", &client_id, "ok", restored_count);
-    Ok(Json(RestoreResponse {
-        restored_text: restored,
-    }))
+    Ok(Json(RestoreResponse { restored_text }))
+}
+
+/// OpenAI-compatible AI proxy: redacts secrets in `messages`, forwards to upstream LLM, restores tokens in response.
+async fn handle_chat_completions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(mut body): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
+    let client_id = check_auth_and_rate_limit(&headers, &state.clients)?;
+
+    let upstream_url = match &state.upstream_llm_url {
+        Some(url) => url.as_str(),
+        None => {
+            audit_log("proxy_chat", &client_id, "proxy_disabled", 0);
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorResponse {
+                    error: "UPSTREAM_LLM_URL is not configured".to_string(),
+                }),
+            ));
+        }
+    };
+
+    let mut total_redacted = 0;
+    if let Some(messages) = body.get_mut("messages").and_then(|m| m.as_array_mut()) {
+        for msg in messages.iter_mut() {
+            if let Some(content) = msg.get_mut("content").and_then(|c| c.as_str()) {
+                let (sanitized, count) = redact_text(content, &state);
+                total_redacted += count;
+                msg["content"] = Value::String(sanitized);
+            }
+        }
+    }
+
+    let mut req = state.http_client.post(upstream_url).json(&body);
+    if let Some(key) = &state.upstream_api_key {
+        req = req.bearer_auth(key.as_str());
+    }
+
+    let resp = req.send().await.map_err(|e| {
+        audit_log("proxy_chat", &client_id, "upstream_error", total_redacted);
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(ErrorResponse {
+                error: format!("Upstream LLM error: {}", e),
+            }),
+        )
+    })?;
+
+    let status = resp.status();
+    let mut resp_json: Value = resp.json().await.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(ErrorResponse {
+                error: format!("Invalid JSON from upstream LLM: {}", e),
+            }),
+        )
+    })?;
+
+    if !status.is_success() {
+        audit_log("proxy_chat", &client_id, "upstream_non_2xx", total_redacted);
+        return Err((
+            StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
+            Json(ErrorResponse {
+                error: resp_json.to_string(),
+            }),
+        ));
+    }
+
+    if let Some(choices) = resp_json.get_mut("choices").and_then(|c| c.as_array_mut()) {
+        for choice in choices.iter_mut() {
+            if let Some(content) = choice
+                .get_mut("message")
+                .and_then(|m| m.get("content"))
+                .and_then(|c| c.as_str())
+            {
+                let (restored, _) = restore_text(content, &state);
+                choice["message"]["content"] = Value::String(restored);
+            }
+        }
+    }
+
+    audit_log("proxy_chat", &client_id, "ok", total_redacted);
+    Ok(Json(resp_json))
 }
 
 #[tokio::main]
 async fn main() {
-    let master_secret = env::var("QSHRIFT_MASTER_KEY")
-        .expect("QSHRIFT_MASTER_KEY must be set");
-    let key_id = env::var("QSHRIFT_KEY_ID").unwrap_or_else(|_| "k1".to_string());
+    // Supports QSHRIFT_KEYS="k1:secret1,k2:secret2" for rotation, with fallback to QSHRIFT_MASTER_KEY
+    let keys_env = env::var("QSHRIFT_KEYS").unwrap_or_else(|_| {
+        let single = env::var("QSHRIFT_MASTER_KEY")
+            .expect("Set QSHRIFT_KEYS (k1:secret1,k2:secret2) or QSHRIFT_MASTER_KEY");
+        let kid = env::var("QSHRIFT_KEY_ID").unwrap_or_else(|_| "k1".to_string());
+        format!("{}:{}", kid, single)
+    });
+    let active_kid = env::var("QSHRIFT_ACTIVE_KEY_ID").ok();
+    let keyring = KeyRing::from_env_str(&keys_env, active_kid.as_deref())
+        .expect("Failed to initialize KeyRing with Argon2id");
 
     let raw_keys = env::var("QSHRIFT_API_KEYS")
         .expect("QSHRIFT_API_KEYS must be set (e.g. key1:60,key2:10)");
@@ -300,7 +396,6 @@ async fn main() {
             }
         }
     }
-
     if clients_map.is_empty() {
         panic!("No valid API keys parsed from QSHRIFT_API_KEYS");
     }
@@ -318,11 +413,13 @@ async fn main() {
     let qsh_token_pattern = Regex::new(r"q\.qsh:v2:[a-zA-Z0-9_-]+:[A-Za-z0-9+/=]+").unwrap();
 
     let state = AppState {
-        master_secret: Arc::new(master_secret),
-        key_id: Arc::new(key_id),
+        keyring: Arc::new(keyring),
         clients: Arc::new(Mutex::new(clients_map)),
         secret_patterns: Arc::new(secret_patterns),
         qsh_token_pattern: Arc::new(qsh_token_pattern),
+        http_client: reqwest::Client::new(),
+        upstream_llm_url: env::var("UPSTREAM_LLM_URL").ok().map(Arc::new),
+        upstream_api_key: env::var("UPSTREAM_API_KEY").ok().map(Arc::new),
     };
 
     let app = Router::new()
@@ -331,12 +428,16 @@ async fn main() {
         .route("/v1/verify", post(handle_verify))
         .route("/v1/redact", post(handle_redact))
         .route("/v1/restore", post(handle_restore))
+        .route("/v1/chat/completions", post(handle_chat_completions))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8080")
         .await
         .expect("Failed to bind port 8080");
 
-    println!("Qshrift AI Security Gateway v{} running on http://0.0.0.0:8080", env!("CARGO_PKG_VERSION"));
+    println!(
+        "Qshrift AI Security Gateway v{} running on http://0.0.0.0:8080",
+        env!("CARGO_PKG_VERSION")
+    );
     axum::serve(listener, app).await.unwrap();
 }
