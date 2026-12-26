@@ -1,17 +1,17 @@
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
-    routing::post,
+    routing::{get, post},
     Json, Router,
 };
-use qshrift_core::{open_qsh, seal_qsh};
+use qshrift_core::{open_qsh, seal_qsh_with_kid};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     env,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 struct ClientState {
@@ -23,9 +23,17 @@ struct ClientState {
 #[derive(Clone)]
 struct AppState {
     master_secret: Arc<String>,
+    key_id: Arc<String>,
     clients: Arc<Mutex<HashMap<String, ClientState>>>,
     secret_patterns: Arc<Vec<Regex>>,
     qsh_token_pattern: Arc<Regex>,
+}
+
+#[derive(Serialize)]
+struct HealthResponse {
+    status: &'static str,
+    version: &'static str,
+    key_id: String,
 }
 
 #[derive(Deserialize)]
@@ -75,10 +83,26 @@ struct ErrorResponse {
     error: String,
 }
 
+fn audit_log(event: &str, client_id: &str, status: &str, count: usize) {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let masked = if client_id.len() > 8 {
+        &client_id[..8]
+    } else {
+        "anon"
+    };
+    println!(
+        r#"{{"ts":{},"event":"{}","client":"{}***","status":"{}","count":{}}}"#,
+        ts, event, masked, status, count
+    );
+}
+
 fn check_auth_and_rate_limit(
     headers: &HeaderMap,
     clients: &Arc<Mutex<HashMap<String, ClientState>>>,
-) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+) -> Result<String, (StatusCode, Json<ErrorResponse>)> {
     let auth_header = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
@@ -124,7 +148,15 @@ fn check_auth_and_rate_limit(
     }
 
     client.count += 1;
-    Ok(())
+    Ok(api_key.to_string())
+}
+
+async fn handle_health(State(state): State<AppState>) -> Json<HealthResponse> {
+    Json(HealthResponse {
+        status: "ok",
+        version: env!("CARGO_PKG_VERSION"),
+        key_id: state.key_id.as_ref().clone(),
+    })
 }
 
 async fn handle_seal(
@@ -132,9 +164,10 @@ async fn handle_seal(
     headers: HeaderMap,
     Json(payload): Json<SealRequest>,
 ) -> Result<Json<SealResponse>, (StatusCode, Json<ErrorResponse>)> {
-    check_auth_and_rate_limit(&headers, &state.clients)?;
+    let client_id = check_auth_and_rate_limit(&headers, &state.clients)?;
 
     if payload.password.is_empty() {
+        audit_log("seal", &client_id, "bad_request", 0);
         return Err((
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse {
@@ -143,14 +176,20 @@ async fn handle_seal(
         ));
     }
 
-    match seal_qsh(&payload.password, &state.master_secret) {
-        Ok(token) => Ok(Json(SealResponse { token })),
-        Err(e) => Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                error: e.to_string(),
-            }),
-        )),
+    match seal_qsh_with_kid(&payload.password, &state.master_secret, &state.key_id) {
+        Ok(token) => {
+            audit_log("seal", &client_id, "ok", 1);
+            Ok(Json(SealResponse { token }))
+        }
+        Err(e) => {
+            audit_log("seal", &client_id, "error", 0);
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: e.to_string(),
+                }),
+            ))
+        }
     }
 }
 
@@ -159,15 +198,20 @@ async fn handle_verify(
     headers: HeaderMap,
     Json(payload): Json<VerifyRequest>,
 ) -> Result<Json<VerifyResponse>, (StatusCode, Json<ErrorResponse>)> {
-    check_auth_and_rate_limit(&headers, &state.clients)?;
+    let client_id = check_auth_and_rate_limit(&headers, &state.clients)?;
 
     match open_qsh(&payload.token, &state.master_secret) {
         Ok(decrypted) => {
             let h1 = blake3::hash(decrypted.as_bytes());
             let h2 = blake3::hash(payload.password.as_bytes());
-            Ok(Json(VerifyResponse { valid: h1 == h2 }))
+            let valid = h1 == h2;
+            audit_log("verify", &client_id, if valid { "valid" } else { "invalid" }, 1);
+            Ok(Json(VerifyResponse { valid }))
         }
-        Err(_) => Ok(Json(VerifyResponse { valid: false })),
+        Err(_) => {
+            audit_log("verify", &client_id, "invalid_token", 0);
+            Ok(Json(VerifyResponse { valid: false }))
+        }
     }
 }
 
@@ -176,7 +220,7 @@ async fn handle_redact(
     headers: HeaderMap,
     Json(payload): Json<RedactRequest>,
 ) -> Result<Json<RedactResponse>, (StatusCode, Json<ErrorResponse>)> {
-    check_auth_and_rate_limit(&headers, &state.clients)?;
+    let client_id = check_auth_and_rate_limit(&headers, &state.clients)?;
 
     let mut result = payload.text;
     let mut redacted_count = 0;
@@ -185,7 +229,7 @@ async fn handle_redact(
         result = re
             .replace_all(&result, |caps: &regex::Captures| {
                 let matched = &caps[0];
-                match seal_qsh(matched, &state.master_secret) {
+                match seal_qsh_with_kid(matched, &state.master_secret, &state.key_id) {
                     Ok(token) => {
                         redacted_count += 1;
                         token
@@ -196,6 +240,7 @@ async fn handle_redact(
             .to_string();
     }
 
+    audit_log("redact", &client_id, "ok", redacted_count);
     Ok(Json(RedactResponse {
         sanitized_text: result,
         redacted_count,
@@ -207,19 +252,24 @@ async fn handle_restore(
     headers: HeaderMap,
     Json(payload): Json<RestoreRequest>,
 ) -> Result<Json<RestoreResponse>, (StatusCode, Json<ErrorResponse>)> {
-    check_auth_and_rate_limit(&headers, &state.clients)?;
+    let client_id = check_auth_and_rate_limit(&headers, &state.clients)?;
+    let mut restored_count = 0;
 
     let restored = state
         .qsh_token_pattern
         .replace_all(&payload.text, |caps: &regex::Captures| {
             let token = &caps[0];
             match open_qsh(token, &state.master_secret) {
-                Ok(plaintext) => plaintext.to_string(),
+                Ok(plaintext) => {
+                    restored_count += 1;
+                    plaintext.to_string()
+                }
                 Err(_) => token.to_string(),
             }
         })
         .to_string();
 
+    audit_log("restore", &client_id, "ok", restored_count);
     Ok(Json(RestoreResponse {
         restored_text: restored,
     }))
@@ -229,6 +279,7 @@ async fn handle_restore(
 async fn main() {
     let master_secret = env::var("QSHRIFT_MASTER_KEY")
         .expect("QSHRIFT_MASTER_KEY must be set");
+    let key_id = env::var("QSHRIFT_KEY_ID").unwrap_or_else(|_| "k1".to_string());
 
     let raw_keys = env::var("QSHRIFT_API_KEYS")
         .expect("QSHRIFT_API_KEYS must be set (e.g. key1:60,key2:10)");
@@ -264,16 +315,18 @@ async fn main() {
         Regex::new(r"\b[a-fA-F0-9]{32,64}\b").unwrap(),
     ];
 
-    let qsh_token_pattern = Regex::new(r"q\.qsh:[A-Za-z0-9+/=]+").unwrap();
+    let qsh_token_pattern = Regex::new(r"q\.qsh:v2:[a-zA-Z0-9_-]+:[A-Za-z0-9+/=]+").unwrap();
 
     let state = AppState {
         master_secret: Arc::new(master_secret),
+        key_id: Arc::new(key_id),
         clients: Arc::new(Mutex::new(clients_map)),
         secret_patterns: Arc::new(secret_patterns),
         qsh_token_pattern: Arc::new(qsh_token_pattern),
     };
 
     let app = Router::new()
+        .route("/health", get(handle_health))
         .route("/v1/seal", post(handle_seal))
         .route("/v1/verify", post(handle_verify))
         .route("/v1/redact", post(handle_redact))
@@ -284,6 +337,6 @@ async fn main() {
         .await
         .expect("Failed to bind port 8080");
 
-    println!("Qshrift AI Security Gateway (DLP Proxy) running on http://0.0.0.0:8080");
+    println!("Qshrift AI Security Gateway v{} running on http://0.0.0.0:8080", env!("CARGO_PKG_VERSION"));
     axum::serve(listener, app).await.unwrap();
 }
