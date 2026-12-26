@@ -1,0 +1,3 @@
+{$QSHRIFT_DOMAIN} {
+    reverse_proxy qshrift:8080
+}
