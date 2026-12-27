@@ -1,7 +1,7 @@
 use argon2::{Algorithm, Argon2, Params, Version};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chacha20poly1305::{
-    aead::{Aead, KeyInit},
+    aead::{Aead, KeyInit, Payload},
     ChaCha20Poly1305, Nonce,
 };
 use rand::RngCore;
@@ -10,7 +10,7 @@ use std::fmt;
 use zeroize::{Zeroize, Zeroizing};
 
 const TOKEN_PREFIX: &str = "q.qsh:";
-const VERSION_BYTE: u8 = 0x02;
+const VERSION_BYTE: u8 = 0x03;
 const NONCE_LEN: usize = 12;
 
 #[derive(Debug)]
@@ -38,7 +38,6 @@ impl fmt::Display for QshError {
     }
 }
 
-/// Derives a 32-byte Key Encryption Key (KEK) once using Argon2id.
 fn derive_kek_argon2id(master_secret: &str, kid: &str) -> Result<Zeroizing<[u8; 32]>, QshError> {
     let salt_hash = blake3::hash(format!("qshrift:kek:{}", kid).as_bytes());
     let salt = &salt_hash.as_bytes()[..16];
@@ -51,14 +50,12 @@ fn derive_kek_argon2id(master_secret: &str, kid: &str) -> Result<Zeroizing<[u8; 
     Ok(key)
 }
 
-/// KeyRing holds pre-derived Argon2id keys for fast ChaCha20-Poly1305 ops and real key rotation.
 pub struct KeyRing {
     active_kid: String,
     keys: HashMap<String, Zeroizing<[u8; 32]>>,
 }
 
 impl KeyRing {
-    /// Parses `k1:secret1,k2:secret2` and uses the last key (or explicit `active_kid`) as active.
     pub fn from_env_str(raw: &str, active_kid: Option<&str>) -> Result<Self, QshError> {
         let mut keys = HashMap::new();
         let mut last_kid = String::new();
@@ -99,8 +96,8 @@ impl KeyRing {
         &self.active_kid
     }
 
-    /// Seals plaintext with the active key: `q.qsh:v2:<kid>:<base64(version|nonce|ciphertext)>`
-    pub fn seal(&self, plaintext: &str) -> Result<String, QshError> {
+    /// Seals plaintext bound to `owner_aad` (client ID hash) to prevent IDOR across clients.
+    pub fn seal_for(&self, plaintext: &str, owner_aad: &[u8]) -> Result<String, QshError> {
         let key = self
             .keys
             .get(&self.active_kid)
@@ -113,10 +110,18 @@ impl KeyRing {
         let nonce = Nonce::from_slice(&nonce_bytes);
 
         let mut plain_bytes = plaintext.as_bytes().to_vec();
-        let ciphertext = cipher.encrypt(nonce, plain_bytes.as_slice()).map_err(|_| {
-            plain_bytes.zeroize();
-            QshError::EncryptionError
-        })?;
+        let ciphertext = cipher
+            .encrypt(
+                nonce,
+                Payload {
+                    msg: plain_bytes.as_slice(),
+                    aad: owner_aad,
+                },
+            )
+            .map_err(|_| {
+                plain_bytes.zeroize();
+                QshError::EncryptionError
+            })?;
         plain_bytes.zeroize();
 
         let mut payload = Vec::with_capacity(1 + NONCE_LEN + ciphertext.len());
@@ -125,21 +130,21 @@ impl KeyRing {
         payload.extend_from_slice(&ciphertext);
 
         Ok(format!(
-            "{}v2:{}:{}",
+            "{}v3:{}:{}",
             TOKEN_PREFIX,
             self.active_kid,
             BASE64.encode(payload)
         ))
     }
 
-    /// Opens a `q.qsh:v2:<kid>:<base64>` token using the exact key matching `<kid>`.
-    pub fn open(&self, token: &str) -> Result<Zeroizing<String>, QshError> {
+    /// Opens a `q.qsh:v3:<kid>:<base64>` token only if `owner_aad` matches the sealing client.
+    pub fn open_for(&self, token: &str, owner_aad: &[u8]) -> Result<Zeroizing<String>, QshError> {
         let stripped = token
             .strip_prefix(TOKEN_PREFIX)
             .ok_or(QshError::InvalidFormat)?;
 
         let parts: Vec<&str> = stripped.splitn(3, ':').collect();
-        if parts.len() != 3 || parts[0] != "v2" {
+        if parts.len() != 3 || parts[0] != "v3" {
             return Err(QshError::InvalidFormat);
         }
 
@@ -167,7 +172,13 @@ impl KeyRing {
         let nonce = Nonce::from_slice(nonce_bytes);
 
         let decrypted = cipher
-            .decrypt(nonce, ciphertext)
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: ciphertext,
+                    aad: owner_aad,
+                },
+            )
             .map_err(|_| QshError::DecryptionError)?;
 
         let s = String::from_utf8(decrypted).map_err(|_| QshError::DecryptionError)?;
@@ -175,7 +186,6 @@ impl KeyRing {
     }
 }
 
-/// Splits a secret into `n` XOR shards (n-of-n). All `n` shards are required to reconstruct.
 pub fn split_secret(secret: &[u8], shards: usize) -> Result<Vec<Vec<u8>>, QshError> {
     if shards < 2 || secret.is_empty() {
         return Err(QshError::ShardingError);
@@ -196,7 +206,6 @@ pub fn split_secret(secret: &[u8], shards: usize) -> Result<Vec<Vec<u8>>, QshErr
     Ok(out)
 }
 
-/// Reconstructs the original secret from all `n` XOR shards.
 pub fn combine_secret(shards: &[Vec<u8>]) -> Result<Zeroizing<Vec<u8>>, QshError> {
     if shards.len() < 2 {
         return Err(QshError::ShardingError);
@@ -219,51 +228,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn key_rotation_opens_old_and_new_tokens() {
-        let ring_v1 = KeyRing::from_env_str("k1:old-secret-key", Some("k1")).unwrap();
-        let old_token = ring_v1.seal("legacy@example.com").unwrap();
-        assert!(old_token.starts_with("q.qsh:v2:k1:"));
+    fn idor_blocked_by_aad() {
+        let ring = KeyRing::from_env_str("k1:secret1", Some("k1")).unwrap();
+        let alice_aad = b"alice-hash";
+        let bob_aad = b"bob-hash";
 
-        let ring_v2 =
-            KeyRing::from_env_str("k1:old-secret-key,k2:new-secret-key", Some("k2")).unwrap();
-        let new_token = ring_v2.seal("current@example.com").unwrap();
-        assert!(new_token.starts_with("q.qsh:v2:k2:"));
-
-        assert_eq!(ring_v2.open(&old_token).unwrap().as_str(), "legacy@example.com");
-        assert_eq!(ring_v2.open(&new_token).unwrap().as_str(), "current@example.com");
+        let token = ring.seal_for("alice-secret", alice_aad).unwrap();
+        assert_eq!(ring.open_for(&token, alice_aad).unwrap().as_str(), "alice-secret");
+        assert!(ring.open_for(&token, bob_aad).is_err());
     }
 
     #[test]
-    fn unknown_kid_is_rejected() {
+    fn key_rotation_opens_old_and_new_tokens() {
+        let aad = b"client-1";
+        let ring_v1 = KeyRing::from_env_str("k1:old-secret", Some("k1")).unwrap();
+        let old_token = ring_v1.seal_for("legacy@example.com", aad).unwrap();
+
+        let ring_v2 = KeyRing::from_env_str("k1:old-secret,k2:new-secret", Some("k2")).unwrap();
+        let new_token = ring_v2.seal_for("current@example.com", aad).unwrap();
+
+        assert_eq!(ring_v2.open_for(&old_token, aad).unwrap().as_str(), "legacy@example.com");
+        assert_eq!(ring_v2.open_for(&new_token, aad).unwrap().as_str(), "current@example.com");
+    }
+
+    #[test]
+    fn unknown_kid_rejected() {
         let ring_v1 = KeyRing::from_env_str("k1:secret1", Some("k1")).unwrap();
-        let token = ring_v1.seal("secret").unwrap();
+        let token = ring_v1.seal_for("secret", b"c1").unwrap();
         let ring_v2 = KeyRing::from_env_str("k2:secret2", Some("k2")).unwrap();
-        assert!(matches!(ring_v2.open(&token), Err(QshError::UnknownKeyId(_))));
+        assert!(matches!(ring_v2.open_for(&token, b"c1"), Err(QshError::UnknownKeyId(_))));
     }
 
     #[test]
     fn tampered_token_fails() {
         let ring = KeyRing::from_env_str("k1:secret1", Some("k1")).unwrap();
-        let mut token = ring.seal("secret-data").unwrap();
+        let mut token = ring.seal_for("secret-data", b"c1").unwrap();
         let last = token.pop().unwrap();
         token.push(if last == 'A' { 'B' } else { 'A' });
-        assert!(ring.open(&token).is_err());
+        assert!(ring.open_for(&token, b"c1").is_err());
     }
 
     #[test]
     fn secret_sharding_roundtrip() {
         let master = b"qshrift-master-key-bytes-32-len!";
         let shards = split_secret(master, 3).unwrap();
-        assert_eq!(shards.len(), 3);
-        let recovered = combine_secret(&shards).unwrap();
-        assert_eq!(recovered.as_slice(), master);
-    }
-
-    #[test]
-    fn missing_shard_does_not_recover_secret() {
-        let master = b"top-secret-key";
-        let shards = split_secret(master, 3).unwrap();
-        let partial = combine_secret(&shards[..2]).unwrap();
-        assert_ne!(partial.as_slice(), master);
+        assert_eq!(combine_secret(&shards).unwrap().as_slice(), master);
+        assert_ne!(combine_secret(&shards[..2]).unwrap().as_slice(), master);
     }
 }

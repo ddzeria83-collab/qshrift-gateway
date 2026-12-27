@@ -1,5 +1,5 @@
 use axum::{
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode},
     routing::{get, post},
     Json, Router,
@@ -11,11 +11,18 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     env,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use subtle::ConstantTimeEq;
+use tokio::sync::Mutex;
+
+const MAX_BODY_BYTES: usize = 256 * 1024;
+const MAX_TEXT_CHARS: usize = 64 * 1024;
 
 struct ClientState {
+    key_hash: [u8; 32],
+    client_log_id: String,
     limit_per_min: u32,
     count: u32,
     window_start: Instant,
@@ -24,8 +31,8 @@ struct ClientState {
 #[derive(Clone)]
 struct AppState {
     keyring: Arc<KeyRing>,
-    clients: Arc<Mutex<HashMap<String, ClientState>>>,
-    secret_patterns: Arc<Vec<Regex>>,
+    clients: Arc<Mutex<Vec<ClientState>>>,
+    combined_secret_regex: Arc<Regex>,
     qsh_token_pattern: Arc<Regex>,
     http_client: reqwest::Client,
     upstream_llm_url: Option<Arc<String>>,
@@ -87,55 +94,59 @@ struct ErrorResponse {
     error: String,
 }
 
-fn audit_log(event: &str, client_id: &str, status: &str, count: usize) {
+fn audit_log(event: &str, client_log_id: &str, status: &str, count: usize) {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    let masked = if client_id.len() > 8 {
-        &client_id[..8]
-    } else {
-        "anon"
-    };
     println!(
-        r#"{{"ts":{},"event":"{}","client":"{}***","status":"{}","count":{}}}"#,
-        ts, event, masked, status, count
+        r#"{{"ts":{},"event":"{}","client":"{}","status":"{}","count":{}}}"#,
+        ts, event, client_log_id, status, count
     );
 }
 
-fn check_auth_and_rate_limit(
+async fn check_auth_and_rate_limit(
     headers: &HeaderMap,
-    clients: &Arc<Mutex<HashMap<String, ClientState>>>,
-) -> Result<String, (StatusCode, Json<ErrorResponse>)> {
+    clients: &Arc<Mutex<Vec<ClientState>>>,
+) -> Result<([u8; 32], String), (StatusCode, Json<ErrorResponse>)> {
     let auth_header = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
 
-    let api_key = match auth_header.strip_prefix("Bearer ") {
-        Some(k) => k.trim(),
-        None => {
-            return Err((
+    let api_key = auth_header
+        .strip_prefix("Bearer ")
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .ok_or_else(|| {
+            (
                 StatusCode::UNAUTHORIZED,
                 Json(ErrorResponse {
                     error: "Missing or invalid Authorization header".to_string(),
                 }),
-            ));
-        }
-    };
+            )
+        })?;
 
-    let mut map = clients.lock().unwrap();
-    let client = match map.get_mut(api_key) {
-        Some(c) => c,
-        None => {
-            return Err((
-                StatusCode::UNAUTHORIZED,
-                Json(ErrorResponse {
-                    error: "Invalid API key".to_string(),
-                }),
-            ));
+    let incoming_hash = blake3::hash(api_key.as_bytes());
+    let mut list = clients.lock().await;
+
+    let mut matched_idx = None;
+    for (idx, state) in list.iter().enumerate() {
+        if bool::from(state.key_hash.ct_eq(incoming_hash.as_bytes())) {
+            matched_idx = Some(idx);
         }
-    };
+    }
+
+    let idx = matched_idx.ok_or_else(|| {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(ErrorResponse {
+                error: "Invalid API key".to_string(),
+            }),
+        )
+    })?;
+
+    let client = &mut list[idx];
 
     if client.window_start.elapsed() >= Duration::from_secs(60) {
         client.window_start = Instant::now();
@@ -152,36 +163,47 @@ fn check_auth_and_rate_limit(
     }
 
     client.count += 1;
-    Ok(api_key.to_string())
+    Ok((client.key_hash, client.client_log_id.clone()))
 }
 
-fn redact_text(text: &str, state: &AppState) -> (String, usize) {
-    let mut result = text.to_string();
-    let mut count = 0;
-    for re in state.secret_patterns.iter() {
-        result = re
-            .replace_all(&result, |caps: &regex::Captures| {
-                let matched = &caps[0];
-                match state.keyring.seal(matched) {
-                    Ok(token) => {
-                        count += 1;
-                        token
-                    }
-                    Err(_) => matched.to_string(),
-                }
-            })
-            .to_string();
+fn validate_text_len(text: &str) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    if text.len() > MAX_TEXT_CHARS {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(ErrorResponse {
+                error: format!("Input exceeds maximum allowed size ({} bytes)", MAX_TEXT_CHARS),
+            }),
+        ));
     }
-    (result, count)
+    Ok(())
 }
 
-fn restore_text(text: &str, state: &AppState) -> (String, usize) {
+/// Single-pass redaction to prevent double-encryption of overlapping matches.
+fn redact_text(text: &str, state: &AppState, owner_aad: &[u8]) -> (String, usize) {
+    let mut count = 0;
+    let sanitized = state
+        .combined_secret_regex
+        .replace_all(text, |caps: &regex::Captures| {
+            let matched = &caps[0];
+            match state.keyring.seal_for(matched, owner_aad) {
+                Ok(token) => {
+                    count += 1;
+                    token
+                }
+                Err(_) => matched.to_string(),
+            }
+        })
+        .to_string();
+    (sanitized, count)
+}
+
+fn restore_text(text: &str, state: &AppState, owner_aad: &[u8]) -> (String, usize) {
     let mut count = 0;
     let restored = state
         .qsh_token_pattern
         .replace_all(text, |caps: &regex::Captures| {
             let token = &caps[0];
-            match state.keyring.open(token) {
+            match state.keyring.open_for(token, owner_aad) {
                 Ok(plaintext) => {
                     count += 1;
                     plaintext.to_string()
@@ -191,6 +213,47 @@ fn restore_text(text: &str, state: &AppState) -> (String, usize) {
         })
         .to_string();
     (restored, count)
+}
+
+fn redact_json_recursive(val: &mut Value, state: &AppState, owner_aad: &[u8], total: &mut usize) {
+    match val {
+        Value::String(s) => {
+            let (sanitized, count) = redact_text(s, state, owner_aad);
+            *total += count;
+            *s = sanitized;
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                redact_json_recursive(item, state, owner_aad, total);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                redact_json_recursive(v, state, owner_aad, total);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn restore_json_recursive(val: &mut Value, state: &AppState, owner_aad: &[u8]) {
+    match val {
+        Value::String(s) => {
+            let (restored, _) = restore_text(s, state, owner_aad);
+            *s = restored;
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                restore_json_recursive(item, state, owner_aad);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                restore_json_recursive(v, state, owner_aad);
+            }
+        }
+        _ => {}
+    }
 }
 
 async fn handle_health(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -207,9 +270,10 @@ async fn handle_seal(
     headers: HeaderMap,
     Json(payload): Json<SealRequest>,
 ) -> Result<Json<SealResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let client_id = check_auth_and_rate_limit(&headers, &state.clients)?;
+    let (owner_aad, log_id) = check_auth_and_rate_limit(&headers, &state.clients).await?;
+    validate_text_len(&payload.password)?;
     if payload.password.is_empty() {
-        audit_log("seal", &client_id, "bad_request", 0);
+        audit_log("seal", &log_id, "bad_request", 0);
         return Err((
             StatusCode::BAD_REQUEST,
             Json(ErrorResponse {
@@ -217,13 +281,13 @@ async fn handle_seal(
             }),
         ));
     }
-    match state.keyring.seal(&payload.password) {
+    match state.keyring.seal_for(&payload.password, &owner_aad) {
         Ok(token) => {
-            audit_log("seal", &client_id, "ok", 1);
+            audit_log("seal", &log_id, "ok", 1);
             Ok(Json(SealResponse { token }))
         }
         Err(e) => {
-            audit_log("seal", &client_id, "error", 0);
+            audit_log("seal", &log_id, "error", 0);
             Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorResponse {
@@ -239,17 +303,18 @@ async fn handle_verify(
     headers: HeaderMap,
     Json(payload): Json<VerifyRequest>,
 ) -> Result<Json<VerifyResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let client_id = check_auth_and_rate_limit(&headers, &state.clients)?;
-    match state.keyring.open(&payload.token) {
+    let (owner_aad, log_id) = check_auth_and_rate_limit(&headers, &state.clients).await?;
+    validate_text_len(&payload.password)?;
+    match state.keyring.open_for(&payload.token, &owner_aad) {
         Ok(decrypted) => {
             let h1 = blake3::hash(decrypted.as_bytes());
             let h2 = blake3::hash(payload.password.as_bytes());
-            let valid = h1 == h2;
-            audit_log("verify", &client_id, if valid { "valid" } else { "invalid" }, 1);
+            let valid = bool::from(h1.as_bytes().ct_eq(h2.as_bytes()));
+            audit_log("verify", &log_id, if valid { "valid" } else { "invalid" }, 1);
             Ok(Json(VerifyResponse { valid }))
         }
         Err(_) => {
-            audit_log("verify", &client_id, "invalid_token", 0);
+            audit_log("verify", &log_id, "invalid_token", 0);
             Ok(Json(VerifyResponse { valid: false }))
         }
     }
@@ -260,9 +325,10 @@ async fn handle_redact(
     headers: HeaderMap,
     Json(payload): Json<RedactRequest>,
 ) -> Result<Json<RedactResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let client_id = check_auth_and_rate_limit(&headers, &state.clients)?;
-    let (sanitized_text, redacted_count) = redact_text(&payload.text, &state);
-    audit_log("redact", &client_id, "ok", redacted_count);
+    let (owner_aad, log_id) = check_auth_and_rate_limit(&headers, &state.clients).await?;
+    validate_text_len(&payload.text)?;
+    let (sanitized_text, redacted_count) = redact_text(&payload.text, &state, &owner_aad);
+    audit_log("redact", &log_id, "ok", redacted_count);
     Ok(Json(RedactResponse {
         sanitized_text,
         redacted_count,
@@ -274,24 +340,24 @@ async fn handle_restore(
     headers: HeaderMap,
     Json(payload): Json<RestoreRequest>,
 ) -> Result<Json<RestoreResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let client_id = check_auth_and_rate_limit(&headers, &state.clients)?;
-    let (restored_text, restored_count) = restore_text(&payload.text, &state);
-    audit_log("restore", &client_id, "ok", restored_count);
+    let (owner_aad, log_id) = check_auth_and_rate_limit(&headers, &state.clients).await?;
+    validate_text_len(&payload.text)?;
+    let (restored_text, restored_count) = restore_text(&payload.text, &state, &owner_aad);
+    audit_log("restore", &log_id, "ok", restored_count);
     Ok(Json(RestoreResponse { restored_text }))
 }
 
-/// OpenAI-compatible AI proxy: redacts secrets in `messages`, forwards to upstream LLM, restores tokens in response.
 async fn handle_chat_completions(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(mut body): Json<Value>,
 ) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
-    let client_id = check_auth_and_rate_limit(&headers, &state.clients)?;
+    let (owner_aad, log_id) = check_auth_and_rate_limit(&headers, &state.clients).await?;
 
     let upstream_url = match &state.upstream_llm_url {
         Some(url) => url.as_str(),
         None => {
-            audit_log("proxy_chat", &client_id, "proxy_disabled", 0);
+            audit_log("proxy_chat", &log_id, "proxy_disabled", 0);
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(ErrorResponse {
@@ -302,14 +368,11 @@ async fn handle_chat_completions(
     };
 
     let mut total_redacted = 0;
-    if let Some(messages) = body.get_mut("messages").and_then(|m| m.as_array_mut()) {
-        for msg in messages.iter_mut() {
-            if let Some(content) = msg.get_mut("content").and_then(|c| c.as_str()) {
-                let (sanitized, count) = redact_text(content, &state);
-                total_redacted += count;
-                msg["content"] = Value::String(sanitized);
-            }
-        }
+    if let Some(messages) = body.get_mut("messages") {
+        redact_json_recursive(messages, &state, &owner_aad, &mut total_redacted);
+    }
+    if let Some(tools) = body.get_mut("tools") {
+        redact_json_recursive(tools, &state, &owner_aad, &mut total_redacted);
     }
 
     let mut req = state.http_client.post(upstream_url).json(&body);
@@ -318,7 +381,7 @@ async fn handle_chat_completions(
     }
 
     let resp = req.send().await.map_err(|e| {
-        audit_log("proxy_chat", &client_id, "upstream_error", total_redacted);
+        audit_log("proxy_chat", &log_id, "upstream_error", total_redacted);
         (
             StatusCode::BAD_GATEWAY,
             Json(ErrorResponse {
@@ -338,7 +401,7 @@ async fn handle_chat_completions(
     })?;
 
     if !status.is_success() {
-        audit_log("proxy_chat", &client_id, "upstream_non_2xx", total_redacted);
+        audit_log("proxy_chat", &log_id, "upstream_non_2xx", total_redacted);
         return Err((
             StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
             Json(ErrorResponse {
@@ -347,26 +410,16 @@ async fn handle_chat_completions(
         ));
     }
 
-    if let Some(choices) = resp_json.get_mut("choices").and_then(|c| c.as_array_mut()) {
-        for choice in choices.iter_mut() {
-            if let Some(content) = choice
-                .get_mut("message")
-                .and_then(|m| m.get("content"))
-                .and_then(|c| c.as_str())
-            {
-                let (restored, _) = restore_text(content, &state);
-                choice["message"]["content"] = Value::String(restored);
-            }
-        }
+    if let Some(choices) = resp_json.get_mut("choices") {
+        restore_json_recursive(choices, &state, &owner_aad);
     }
 
-    audit_log("proxy_chat", &client_id, "ok", total_redacted);
+    audit_log("proxy_chat", &log_id, "ok", total_redacted);
     Ok(Json(resp_json))
 }
 
 #[tokio::main]
 async fn main() {
-    // Supports QSHRIFT_KEYS="k1:secret1,k2:secret2" for rotation, with fallback to QSHRIFT_MASTER_KEY
     let keys_env = env::var("QSHRIFT_KEYS").unwrap_or_else(|_| {
         let single = env::var("QSHRIFT_MASTER_KEY")
             .expect("Set QSHRIFT_KEYS (k1:secret1,k2:secret2) or QSHRIFT_MASTER_KEY");
@@ -380,44 +433,62 @@ async fn main() {
     let raw_keys = env::var("QSHRIFT_API_KEYS")
         .expect("QSHRIFT_API_KEYS must be set (e.g. key1:60,key2:10)");
 
-    let mut clients_map = HashMap::new();
+    let mut clients_vec = Vec::new();
+    let mut seen = HashMap::new();
     for entry in raw_keys.split(',') {
         let parts: Vec<&str> = entry.trim().split(':').collect();
         if parts.len() == 2 {
-            if let Ok(limit) = parts[1].parse::<u32>() {
-                clients_map.insert(
-                    parts[0].to_string(),
-                    ClientState {
+            let api_key = parts[0].trim();
+            if !api_key.is_empty() && !seen.contains_key(api_key) {
+                if let Ok(limit) = parts[1].trim().parse::<u32>() {
+                    let hash = blake3::hash(api_key.as_bytes());
+                    let hash_bytes = *hash.as_bytes();
+                    let log_id = hash.to_hex()[..8].to_string();
+                    seen.insert(api_key.to_string(), ());
+                    clients_vec.push(ClientState {
+                        key_hash: hash_bytes,
+                        client_log_id: log_id,
                         limit_per_min: limit,
                         count: 0,
                         window_start: Instant::now(),
-                    },
-                );
+                    });
+                }
             }
         }
     }
-    if clients_map.is_empty() {
+    if clients_vec.is_empty() {
         panic!("No valid API keys parsed from QSHRIFT_API_KEYS");
     }
 
-    let secret_patterns = vec![
-        Regex::new(r"sk-[a-zA-Z0-9_-]{16,}").unwrap(),
-        Regex::new(r"ghp_[a-zA-Z0-9]{20,}").unwrap(),
-        Regex::new(r"AKIA[0-9A-Z]{16}").unwrap(),
-        Regex::new(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}").unwrap(),
-        Regex::new(r"Bearer\s+[A-Za-z0-9\-._~+/]+=*").unwrap(),
-        Regex::new(r"(?i)(password|secret|api_key)\s*[:=]\s*[^\s,;]+").unwrap(),
-        Regex::new(r"\b[a-fA-F0-9]{32,64}\b").unwrap(),
-    ];
+    // Single combined regex prevents double-encryption and catches JSON secrets & github_pat_
+    let combined_pattern = [
+        r#"(?i)"(?:password|secret|api_key|token|access_token)"\s*:\s*"[^"]+""#,
+        r"Bearer\s+[A-Za-z0-9\-._~+/]+=*",
+        r"(?i)(?:password|secret|api_key)\s*[:=]\s*[^\s,;]+",
+        r"github_pat_[a-zA-Z0-9_]{20,}",
+        r"ghp_[a-zA-Z0-9]{20,}",
+        r"sk-[a-zA-Z0-9_-]{16,}",
+        r"AKIA[0-9A-Z]{16}",
+        r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}",
+        r"\b[a-fA-F0-9]{32,64}\b",
+    ]
+    .join("|");
 
-    let qsh_token_pattern = Regex::new(r"q\.qsh:v2:[a-zA-Z0-9_-]+:[A-Za-z0-9+/=]+").unwrap();
+    let combined_secret_regex = Regex::new(&combined_pattern).expect("valid combined regex");
+    let qsh_token_pattern =
+        Regex::new(r"q\.qsh:v3:[a-zA-Z0-9_-]+:[A-Za-z0-9+/=]+").expect("valid token regex");
+
+    let http_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("failed to build HTTP client");
 
     let state = AppState {
         keyring: Arc::new(keyring),
-        clients: Arc::new(Mutex::new(clients_map)),
-        secret_patterns: Arc::new(secret_patterns),
+        clients: Arc::new(Mutex::new(clients_vec)),
+        combined_secret_regex: Arc::new(combined_secret_regex),
         qsh_token_pattern: Arc::new(qsh_token_pattern),
-        http_client: reqwest::Client::new(),
+        http_client,
         upstream_llm_url: env::var("UPSTREAM_LLM_URL").ok().map(Arc::new),
         upstream_api_key: env::var("UPSTREAM_API_KEY").ok().map(Arc::new),
     };
@@ -429,6 +500,7 @@ async fn main() {
         .route("/v1/redact", post(handle_redact))
         .route("/v1/restore", post(handle_restore))
         .route("/v1/chat/completions", post(handle_chat_completions))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state);
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:8080")
@@ -439,5 +511,5 @@ async fn main() {
         "Qshrift AI Security Gateway v{} running on http://0.0.0.0:8080",
         env!("CARGO_PKG_VERSION")
     );
-    axum::serve(listener, app).await.unwrap();
+    axum::serve(listener, app).await.expect("server error");
 }

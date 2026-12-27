@@ -2,36 +2,26 @@ services:
   qshrift:
     build: .
     container_name: qshrift
-    restart: unless-stopped
     env_file:
       - .env
-    expose:
-      - "8080"
-    networks:
-      - qshrift_net
+    restart: unless-stopped
 
   caddy:
-    image: caddy:2-alpine
+    image: caddy:2.8-alpine
     container_name: qshrift-caddy
-    restart: unless-stopped
-    env_file:
-      - .env
     ports:
-      - "8080:80"
-      - "8443:443"
+      - "80:80"
+      - "443:443"
+    environment:
+      - QSHRIFT_DOMAIN=${QSHRIFT_DOMAIN}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
     depends_on:
       - qshrift
-    networks:
-      - qshrift_net
+    restart: unless-stopped
 
 volumes:
   caddy_data:
   caddy_config:
-
-networks:
-  qshrift_net:
-    driver: bridge
