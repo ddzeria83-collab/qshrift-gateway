@@ -15,7 +15,10 @@ use std::{
     collections::HashMap,
     convert::Infallible,
     env,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
@@ -25,6 +28,22 @@ const MAX_BODY_BYTES: usize = 256 * 1024;
 const MAX_TEXT_CHARS: usize = 64 * 1024;
 const TOKEN_PREFIX: &str = "q.qsh:";
 const MAX_TOKEN_BUFFER: usize = 512;
+
+#[derive(Default)]
+struct Metrics {
+    requests_total: AtomicU64,
+    secrets_redacted_total: AtomicU64,
+    auth_failures_total: AtomicU64,
+    rate_limited_total: AtomicU64,
+}
+
+#[derive(Serialize)]
+struct MetricsResponse {
+    requests_total: u64,
+    secrets_redacted_total: u64,
+    auth_failures_total: u64,
+    rate_limited_total: u64,
+}
 
 struct ClientState {
     key_hash: [u8; 32],
@@ -43,6 +62,7 @@ struct AppState {
     http_client: reqwest::Client,
     upstream_llm_url: Option<Arc<String>>,
     upstream_api_key: Option<Arc<String>>,
+    metrics: Arc<Metrics>,
 }
 
 #[derive(Serialize)]
@@ -311,6 +331,19 @@ fn restore_json_recursive(val: &mut Value, state: &AppState, owner_aad: &[u8]) {
     }
 }
 
+async fn handle_metrics(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<MetricsResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let _ = check_auth_and_rate_limit(&headers, &state.clients).await?;
+    Ok(Json(MetricsResponse {
+        requests_total: state.metrics.requests_total.load(Ordering::Relaxed),
+        secrets_redacted_total: state.metrics.secrets_redacted_total.load(Ordering::Relaxed),
+        auth_failures_total: state.metrics.auth_failures_total.load(Ordering::Relaxed),
+        rate_limited_total: state.metrics.rate_limited_total.load(Ordering::Relaxed),
+    }))
+}
+
 async fn handle_health(State(state): State<AppState>) -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok",
@@ -383,6 +416,8 @@ async fn handle_redact(
     let (owner_aad, log_id) = check_auth_and_rate_limit(&headers, &state.clients).await?;
     validate_text_len(&payload.text)?;
     let (sanitized_text, redacted_count) = redact_text(&payload.text, &state, &owner_aad);
+    state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+    state.metrics.secrets_redacted_total.fetch_add(redacted_count as u64, Ordering::Relaxed);
     audit_log("redact", &log_id, "ok", redacted_count);
     Ok(Json(RedactResponse {
         sanitized_text,
@@ -625,11 +660,18 @@ async fn main() {
         r"sk-[a-zA-Z0-9_-]{16,}",
         r"AKIA[0-9A-Z]{16}",
         r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}",
+        r"\b[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}\b",
+        r"\b(?:\d[ -]*?){13,19}\b",
         r"\b[a-fA-F0-9]{32,64}\b",
     ]
     .join("|");
 
-    let combined_secret_regex = Regex::new(&combined_pattern).expect("valid combined regex");
+    let full_pattern = match env::var("QSHRIFT_CUSTOM_REGEX") {
+        Ok(custom) if !custom.trim().is_empty() => format!("{}|{}", combined_pattern, custom.trim()),
+        _ => combined_pattern,
+    };
+
+    let combined_secret_regex = Regex::new(&full_pattern).expect("valid combined regex");
     let qsh_token_pattern =
         Regex::new(r"q\.qsh:v3:[a-zA-Z0-9_-]+:[A-Za-z0-9+/=]+\.").expect("valid token regex");
 
@@ -646,10 +688,12 @@ async fn main() {
         http_client,
         upstream_llm_url: env::var("UPSTREAM_LLM_URL").ok().map(Arc::new),
         upstream_api_key: env::var("UPSTREAM_API_KEY").ok().map(Arc::new),
+        metrics: Arc::new(Metrics::default()),
     };
 
     let app = Router::new()
         .route("/health", get(handle_health))
+        .route("/v1/metrics", get(handle_metrics))
         .route("/v1/seal", post(handle_seal))
         .route("/v1/verify", post(handle_verify))
         .route("/v1/redact", post(handle_redact))
