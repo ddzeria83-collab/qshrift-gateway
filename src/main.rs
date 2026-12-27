@@ -462,11 +462,12 @@ async fn main() {
 
     // Single combined regex prevents double-encryption and catches JSON secrets & github_pat_
     let combined_pattern = [
-        r#"(?i)"(?:password|secret|api_key|token|access_token)"\s*:\s*"[^"]+""#,
+        r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        r#"(?i)"[a-z0-9_]*(?:password|secret|api_key|token|access_token)"\s*:\s*"(?:\\.|[^"\\])*""#,
         r"Bearer\s+[A-Za-z0-9\-._~+/]+=*",
-        r"(?i)(?:password|secret|api_key)\s*[:=]\s*[^\s,;]+",
+        r"(?i)[a-z0-9_]*(?:password|secret|api_key)\s*[:=]\s*[^\s,;]+",
         r"github_pat_[a-zA-Z0-9_]{20,}",
-        r"ghp_[a-zA-Z0-9]{20,}",
+        r"gh[pousr]_[a-zA-Z0-9]{20,}",
         r"sk-[a-zA-Z0-9_-]{16,}",
         r"AKIA[0-9A-Z]{16}",
         r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}",
