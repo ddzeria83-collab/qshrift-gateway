@@ -130,7 +130,7 @@ impl KeyRing {
         payload.extend_from_slice(&ciphertext);
 
         Ok(format!(
-            "{}v3:{}:{}",
+            "{}v3:{}:{}.",
             TOKEN_PREFIX,
             self.active_kid,
             BASE64.encode(payload)
@@ -154,8 +154,9 @@ impl KeyRing {
             .get(kid)
             .ok_or_else(|| QshError::UnknownKeyId(kid.to_string()))?;
 
+        let b64_part = parts[2].strip_suffix('.').unwrap_or(parts[2]);
         let raw = BASE64
-            .decode(parts[2])
+            .decode(b64_part)
             .map_err(|_| QshError::InvalidFormat)?;
 
         if raw.len() < 1 + NONCE_LEN + 16 {

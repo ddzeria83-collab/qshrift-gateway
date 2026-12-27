@@ -63,6 +63,7 @@ struct AppState {
     upstream_llm_url: Option<Arc<String>>,
     upstream_api_key: Option<Arc<String>>,
     metrics: Arc<Metrics>,
+    admin_key_hash: Option<[u8; 32]>,
 }
 
 #[derive(Serialize)]
@@ -134,6 +135,7 @@ fn audit_log(event: &str, client_log_id: &str, status: &str, count: usize) {
 async fn check_auth_and_rate_limit(
     headers: &HeaderMap,
     clients: &Arc<Mutex<Vec<ClientState>>>,
+    metrics: &Arc<Metrics>,
 ) -> Result<([u8; 32], String), (StatusCode, Json<ErrorResponse>)> {
     let auth_header = headers
         .get("authorization")
@@ -164,6 +166,7 @@ async fn check_auth_and_rate_limit(
     }
 
     let idx = matched_idx.ok_or_else(|| {
+        metrics.auth_failures_total.fetch_add(1, Ordering::Relaxed);
         (
             StatusCode::UNAUTHORIZED,
             Json(ErrorResponse {
@@ -180,6 +183,7 @@ async fn check_auth_and_rate_limit(
     }
 
     if client.count >= client.limit_per_min {
+        metrics.rate_limited_total.fetch_add(1, Ordering::Relaxed);
         return Err((
             StatusCode::TOO_MANY_REQUESTS,
             Json(ErrorResponse {
@@ -303,8 +307,12 @@ fn redact_json_recursive(val: &mut Value, state: &AppState, owner_aad: &[u8], to
             }
         }
         Value::Object(map) => {
-            for (_, v) in map.iter_mut() {
-                redact_json_recursive(v, state, owner_aad, total);
+            let old_map = std::mem::take(map);
+            for (k, mut v) in old_map {
+                let (new_k, kc) = redact_text(&k, state, owner_aad);
+                *total += kc;
+                redact_json_recursive(&mut v, state, owner_aad, total);
+                map.insert(new_k, v);
             }
         }
         _ => {}
@@ -335,7 +343,25 @@ async fn handle_metrics(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<MetricsResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let _ = check_auth_and_rate_limit(&headers, &state.clients).await?;
+    if let Some(admin_hash) = state.admin_key_hash {
+        let auth_header = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let token = auth_header.strip_prefix("Bearer ").map(str::trim).unwrap_or("");
+        let incoming = blake3::hash(token.as_bytes());
+        if !bool::from(admin_hash.ct_eq(incoming.as_bytes())) {
+            state.metrics.auth_failures_total.fetch_add(1, Ordering::Relaxed);
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                Json(ErrorResponse {
+                    error: "Admin API key required".to_string(),
+                }),
+            ));
+        }
+    } else {
+        let _ = check_auth_and_rate_limit(&headers, &state.clients, &state.metrics).await?;
+    }
     Ok(Json(MetricsResponse {
         requests_total: state.metrics.requests_total.load(Ordering::Relaxed),
         secrets_redacted_total: state.metrics.secrets_redacted_total.load(Ordering::Relaxed),
@@ -358,7 +384,7 @@ async fn handle_seal(
     headers: HeaderMap,
     Json(payload): Json<SealRequest>,
 ) -> Result<Json<SealResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let (owner_aad, log_id) = check_auth_and_rate_limit(&headers, &state.clients).await?;
+    let (owner_aad, log_id) = check_auth_and_rate_limit(&headers, &state.clients, &state.metrics).await?;
     validate_text_len(&payload.password)?;
     if payload.password.is_empty() {
         audit_log("seal", &log_id, "bad_request", 0);
@@ -391,7 +417,7 @@ async fn handle_verify(
     headers: HeaderMap,
     Json(payload): Json<VerifyRequest>,
 ) -> Result<Json<VerifyResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let (owner_aad, log_id) = check_auth_and_rate_limit(&headers, &state.clients).await?;
+    let (owner_aad, log_id) = check_auth_and_rate_limit(&headers, &state.clients, &state.metrics).await?;
     validate_text_len(&payload.password)?;
     match state.keyring.open_for(&payload.token, &owner_aad) {
         Ok(decrypted) => {
@@ -413,7 +439,7 @@ async fn handle_redact(
     headers: HeaderMap,
     Json(payload): Json<RedactRequest>,
 ) -> Result<Json<RedactResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let (owner_aad, log_id) = check_auth_and_rate_limit(&headers, &state.clients).await?;
+    let (owner_aad, log_id) = check_auth_and_rate_limit(&headers, &state.clients, &state.metrics).await?;
     validate_text_len(&payload.text)?;
     let (sanitized_text, redacted_count) = redact_text(&payload.text, &state, &owner_aad);
     state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
@@ -430,7 +456,7 @@ async fn handle_restore(
     headers: HeaderMap,
     Json(payload): Json<RestoreRequest>,
 ) -> Result<Json<RestoreResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let (owner_aad, log_id) = check_auth_and_rate_limit(&headers, &state.clients).await?;
+    let (owner_aad, log_id) = check_auth_and_rate_limit(&headers, &state.clients, &state.metrics).await?;
     validate_text_len(&payload.text)?;
     let (restored_text, restored_count) = restore_text(&payload.text, &state, &owner_aad);
     audit_log("restore", &log_id, "ok", restored_count);
@@ -442,7 +468,7 @@ async fn handle_chat_completions(
     headers: HeaderMap,
     Json(mut body): Json<Value>,
 ) -> Result<Response, (StatusCode, Json<ErrorResponse>)> {
-    let (owner_aad, log_id) = check_auth_and_rate_limit(&headers, &state.clients).await?;
+    let (owner_aad, log_id) = check_auth_and_rate_limit(&headers, &state.clients, &state.metrics).await?;
 
     let upstream_url = match &state.upstream_llm_url {
         Some(url) => url.as_str(),
@@ -463,12 +489,7 @@ async fn handle_chat_completions(
         .unwrap_or(false);
 
     let mut total_redacted = 0;
-    if let Some(messages) = body.get_mut("messages") {
-        redact_json_recursive(messages, &state, &owner_aad, &mut total_redacted);
-    }
-    if let Some(tools) = body.get_mut("tools") {
-        redact_json_recursive(tools, &state, &owner_aad, &mut total_redacted);
-    }
+    redact_json_recursive(&mut body, &state, &owner_aad, &mut total_redacted);
 
     let mut req = state.http_client.post(upstream_url).json(&body);
     if let Some(key) = &state.upstream_api_key {
@@ -496,6 +517,8 @@ async fn handle_chat_completions(
     }
 
     if is_stream {
+        state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+        state.metrics.secrets_redacted_total.fetch_add(total_redacted as u64, Ordering::Relaxed);
         audit_log("proxy_chat_stream", &log_id, "ok", total_redacted);
         let (tx, rx) = mpsc::channel::<Result<String, Infallible>>(32);
         let state_clone = state.clone();
@@ -602,6 +625,8 @@ async fn handle_chat_completions(
         restore_json_recursive(choices, &state, &owner_aad);
     }
 
+    state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+    state.metrics.secrets_redacted_total.fetch_add(total_redacted as u64, Ordering::Relaxed);
     audit_log("proxy_chat", &log_id, "ok", total_redacted);
     Ok(Json(resp_json).into_response())
 }
@@ -668,7 +693,16 @@ async fn main() {
         r"sk-[a-zA-Z0-9_-]{16,}",
         r"AKIA[0-9A-Z]{16}",
         r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}",
-        r"\b[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}\b",
+        r"\beyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b",
+        r"\b(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}\b",
+        r"\bAIza[0-9A-Za-z_-]{35}\b",
+        r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b",
+        r#"(?i)\b(?:token|pwd|passwd|pass)\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)"#,
+        r"\b[A-Z]{2}\d{2}(?:[ ]?[A-Z0-9]{4}){2,7}(?:[ ]?[A-Z0-9]{1,4})?\b",
+        r"\+995[ -]?5\d{2}(?:[ -]?\d{2}){3}\b",
+        r"(?i)(?:პირადი\s*ნომერი|პ/ნ|personal_id|id_number|\bID)\s*[:=]?\s*\d{11}\b",
+        r"\+995[ -]?5\d{2}[ -]?\d{2}[ -]?\d{2}[ -]?\d{2}\b",
+        r"(?i)(?:პირადი\s*ნომერი|პ/ნ|personal_id|id_number)\s*[:=]?\s*\d{11}\b",
         r"\b(?:\d[ -]*?){13,19}\b",
         r"\b[a-fA-F0-9]{32,64}\b",
     ]
@@ -697,6 +731,10 @@ async fn main() {
         upstream_llm_url: env::var("UPSTREAM_LLM_URL").ok().map(Arc::new),
         upstream_api_key: env::var("UPSTREAM_API_KEY").ok().map(Arc::new),
         metrics: Arc::new(Metrics::default()),
+        admin_key_hash: env::var("QSHRIFT_ADMIN_KEY")
+            .ok()
+            .filter(|k| !k.trim().is_empty())
+            .map(|k| *blake3::hash(k.trim().as_bytes()).as_bytes()),
     };
 
     let app = Router::new()
