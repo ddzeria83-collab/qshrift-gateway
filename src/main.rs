@@ -503,7 +503,7 @@ async fn handle_chat_completions(
 
         tokio::spawn(async move {
             let mut stream = resp.bytes_stream();
-            let mut line_buf = String::new();
+            let mut line_buf: Vec<u8> = Vec::new();
             let mut pending = String::new();
 
             while let Some(chunk_res) = stream.next().await {
@@ -511,11 +511,13 @@ async fn handle_chat_completions(
                     Ok(c) => c,
                     Err(_) => break,
                 };
-                line_buf.push_str(&String::from_utf8_lossy(&chunk));
+                line_buf.extend_from_slice(&chunk);
 
-                while let Some(nl_pos) = line_buf.find('\n') {
-                    let line = line_buf[..nl_pos].trim_end_matches('\r').to_string();
-                    line_buf = line_buf[nl_pos + 1..].to_string();
+                while let Some(nl_pos) = line_buf.iter().position(|&b| b == b'\n') {
+                    let raw_line = line_buf.drain(..=nl_pos).collect::<Vec<u8>>();
+                    let line = String::from_utf8_lossy(&raw_line)
+                        .trim_end_matches(|c| c == '\r' || c == '\n')
+                        .to_string();
 
                     if let Some(data) = line.strip_prefix("data: ") {
                         if data.trim() == "[DONE]" {
@@ -568,6 +570,12 @@ async fn handle_chat_completions(
                         let _ = tx.send(Ok(format!("{}\n", line))).await;
                     }
                 }
+            }
+            if !pending.is_empty() {
+                let flush = serde_json::json!({
+                    "choices": [{"index": 0, "delta": {"content": pending}}]
+                });
+                let _ = tx.send(Ok(format!("data: {}\n\n", flush))).await;
             }
         });
 
