@@ -4,6 +4,13 @@ services:
     container_name: qshrift
     env_file:
       - .env
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 100
+    mem_limit: 256m
     restart: unless-stopped
 
   caddy:
@@ -18,6 +25,8 @@ services:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       - qshrift
     restart: unless-stopped
