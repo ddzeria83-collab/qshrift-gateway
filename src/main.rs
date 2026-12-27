@@ -1,24 +1,30 @@
 use axum::{
+    body::Body,
     extract::{DefaultBodyLimit, State},
-    http::{HeaderMap, StatusCode},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
+use futures_util::StreamExt;
 use qshrift_core::KeyRing;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::HashMap,
+    convert::Infallible,
     env,
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
-use tokio::sync::Mutex;
+use tokio::sync::{mpsc, Mutex};
 
 const MAX_BODY_BYTES: usize = 256 * 1024;
 const MAX_TEXT_CHARS: usize = 64 * 1024;
+const TOKEN_PREFIX: &str = "q.qsh:";
+const MAX_TOKEN_BUFFER: usize = 512;
 
 struct ClientState {
     key_hash: [u8; 32],
@@ -215,6 +221,55 @@ fn restore_text(text: &str, state: &AppState, owner_aad: &[u8]) -> (String, usiz
     (restored, count)
 }
 
+/// Finds the longest suffix of `s` that is a proper prefix of `TOKEN_PREFIX`.
+fn partial_prefix_len(s: &str) -> usize {
+    let max_len = (TOKEN_PREFIX.len() - 1).min(s.len());
+    for len in (1..=max_len).rev() {
+        if s.ends_with(&TOKEN_PREFIX[..len]) {
+            return len;
+        }
+    }
+    0
+}
+
+/// Buffers incomplete `q.qsh:...` tokens across SSE delta chunks and restores complete ones.
+fn process_sse_delta(
+    pending: &mut String,
+    incoming: &str,
+    state: &AppState,
+    owner_aad: &[u8],
+) -> String {
+    pending.push_str(incoming);
+    let (restored, _) = restore_text(pending, state, owner_aad);
+    *pending = restored;
+
+    if pending.len() > MAX_TOKEN_BUFFER {
+        let out = pending.clone();
+        pending.clear();
+        return out;
+    }
+
+    if let Some(pos) = pending.rfind(TOKEN_PREFIX) {
+        let emit = pending[..pos].to_string();
+        let rest = pending[pos..].to_string();
+        *pending = rest;
+        return emit;
+    }
+
+    let hold = partial_prefix_len(pending);
+    if hold > 0 {
+        let split = pending.len() - hold;
+        let emit = pending[..split].to_string();
+        let rest = pending[split..].to_string();
+        *pending = rest;
+        return emit;
+    }
+
+    let out = pending.clone();
+    pending.clear();
+    out
+}
+
 fn redact_json_recursive(val: &mut Value, state: &AppState, owner_aad: &[u8], total: &mut usize) {
     match val {
         Value::String(s) => {
@@ -351,7 +406,7 @@ async fn handle_chat_completions(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(mut body): Json<Value>,
-) -> Result<Json<Value>, (StatusCode, Json<ErrorResponse>)> {
+) -> Result<Response, (StatusCode, Json<ErrorResponse>)> {
     let (owner_aad, log_id) = check_auth_and_rate_limit(&headers, &state.clients).await?;
 
     let upstream_url = match &state.upstream_llm_url {
@@ -366,6 +421,11 @@ async fn handle_chat_completions(
             ));
         }
     };
+
+    let is_stream = body
+        .get("stream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     let mut total_redacted = 0;
     if let Some(messages) = body.get_mut("messages") {
@@ -391,6 +451,101 @@ async fn handle_chat_completions(
     })?;
 
     let status = resp.status();
+    if !status.is_success() {
+        let err_text = resp.text().await.unwrap_or_default();
+        audit_log("proxy_chat", &log_id, "upstream_non_2xx", total_redacted);
+        return Err((
+            StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
+            Json(ErrorResponse { error: err_text }),
+        ));
+    }
+
+    if is_stream {
+        audit_log("proxy_chat_stream", &log_id, "ok", total_redacted);
+        let (tx, rx) = mpsc::channel::<Result<String, Infallible>>(32);
+        let state_clone = state.clone();
+        let owner_vec = owner_aad.to_vec();
+
+        tokio::spawn(async move {
+            let mut stream = resp.bytes_stream();
+            let mut line_buf = String::new();
+            let mut pending = String::new();
+
+            while let Some(chunk_res) = stream.next().await {
+                let chunk = match chunk_res {
+                    Ok(c) => c,
+                    Err(_) => break,
+                };
+                line_buf.push_str(&String::from_utf8_lossy(&chunk));
+
+                while let Some(nl_pos) = line_buf.find('\n') {
+                    let line = line_buf[..nl_pos].trim_end_matches('\r').to_string();
+                    line_buf = line_buf[nl_pos + 1..].to_string();
+
+                    if let Some(data) = line.strip_prefix("data: ") {
+                        if data.trim() == "[DONE]" {
+                            if !pending.is_empty() {
+                                let flush = serde_json::json!({
+                                    "choices": [{"index": 0, "delta": {"content": pending}}]
+                                });
+                                let _ = tx.send(Ok(format!("data: {}\n\n", flush))).await;
+                                pending.clear();
+                            }
+                            let _ = tx.send(Ok("data: [DONE]\n\n".to_string())).await;
+                            return;
+                        }
+
+                        if let Ok(mut json_val) = serde_json::from_str::<Value>(data) {
+                            if let Some(choices) =
+                                json_val.get_mut("choices").and_then(|c| c.as_array_mut())
+                            {
+                                for choice in choices.iter_mut() {
+                                    if let Some(content) = choice
+                                        .get_mut("delta")
+                                        .and_then(|d| d.get_mut("content"))
+                                        .and_then(|c| c.as_str())
+                                        .map(|s| s.to_string())
+                                    {
+                                        let emitted = process_sse_delta(
+                                            &mut pending,
+                                            &content,
+                                            &state_clone,
+                                            &owner_vec,
+                                        );
+                                        if let Some(delta_obj) =
+                                            choice.get_mut("delta").and_then(|d| d.as_object_mut())
+                                        {
+                                            delta_obj.insert(
+                                                "content".to_string(),
+                                                Value::String(emitted),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            let _ = tx.send(Ok(format!("data: {}\n\n", json_val))).await;
+                        } else {
+                            let _ = tx.send(Ok(format!("{}\n", line))).await;
+                        }
+                    } else if line.is_empty() {
+                        continue;
+                    } else {
+                        let _ = tx.send(Ok(format!("{}\n", line))).await;
+                    }
+                }
+            }
+        });
+
+        let body_stream = tokio_stream_from_mpsc(rx);
+        let resp = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .header(header::CACHE_CONTROL, "no-cache")
+            .body(Body::from_stream(body_stream))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        return Ok(resp);
+    }
+
     let mut resp_json: Value = resp.json().await.map_err(|e| {
         (
             StatusCode::BAD_GATEWAY,
@@ -400,22 +555,20 @@ async fn handle_chat_completions(
         )
     })?;
 
-    if !status.is_success() {
-        audit_log("proxy_chat", &log_id, "upstream_non_2xx", total_redacted);
-        return Err((
-            StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
-            Json(ErrorResponse {
-                error: resp_json.to_string(),
-            }),
-        ));
-    }
-
     if let Some(choices) = resp_json.get_mut("choices") {
         restore_json_recursive(choices, &state, &owner_aad);
     }
 
     audit_log("proxy_chat", &log_id, "ok", total_redacted);
-    Ok(Json(resp_json))
+    Ok(Json(resp_json).into_response())
+}
+
+fn tokio_stream_from_mpsc<T: Send + 'static>(
+    rx: mpsc::Receiver<T>,
+) -> impl futures_util::Stream<Item = T> {
+    futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    })
 }
 
 #[tokio::main]
@@ -463,9 +616,10 @@ async fn main() {
     // Single combined regex prevents double-encryption and catches JSON secrets & github_pat_
     let combined_pattern = [
         r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-        r#"(?i)"[a-z0-9_]*(?:password|secret|api_key|token|access_token)"\s*:\s*"(?:\\.|[^"\\])*""#,
+        r#"(?i)["'][a-z0-9_-]*(?:password|secret|api_key|token)[a-z0-9_-]*["']\s*:\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')"#,
         r"Bearer\s+[A-Za-z0-9\-._~+/]+=*",
-        r"(?i)[a-z0-9_]*(?:password|secret|api_key)\s*[:=]\s*[^\s,;]+",
+        r#"(?i)[a-z0-9_]*(?:password|secret|api_key)[a-z0-9_]*\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)"#,
+        r"[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]*:[^/\s@]+@",
         r"github_pat_[a-zA-Z0-9_]{20,}",
         r"gh[pousr]_[a-zA-Z0-9]{20,}",
         r"sk-[a-zA-Z0-9_-]{16,}",
@@ -477,7 +631,7 @@ async fn main() {
 
     let combined_secret_regex = Regex::new(&combined_pattern).expect("valid combined regex");
     let qsh_token_pattern =
-        Regex::new(r"q\.qsh:v3:[a-zA-Z0-9_-]+:[A-Za-z0-9+/=]+").expect("valid token regex");
+        Regex::new(r"q\.qsh:v3:[a-zA-Z0-9_-]+:[A-Za-z0-9+/=]+\.").expect("valid token regex");
 
     let http_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
